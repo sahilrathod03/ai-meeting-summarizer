@@ -1,0 +1,11 @@
+[project]
+name = "ai-meeting-summarizer"
+version = "0.1.0"
+description = "AI Meeting Summarizer that generates concise summaries of meeting transcripts."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "google-genai>=1.30.0",
+    "gradio>=5.42.0",
+    "openai>=1.99.9",
+]

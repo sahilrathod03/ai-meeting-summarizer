@@ -1,0 +1,7 @@
+[00:00] Alice: Thanks everyone for joining. Today we’re reviewing the Q3 marketing campaign results.  
+[00:10] Bob: The campaign drove a 15% increase in website traffic but conversions only went up by 3%.  
+[00:25] Carol: One issue was that we didn’t retarget existing customers properly. That’s something to fix for Q4.  
+[00:40] Alice: Good point. Let’s also make sure we allocate more budget to paid search since that performed best.  
+[00:55] Bob: Action item for me — I’ll draft a new budget proposal by next Monday.  
+[01:05] Carol: I’ll work on improving the retargeting strategy and share an update in two weeks.  
+[01:15] Alice: Perfect. Let’s reconvene in three weeks to review progress. Meeting adjourned.
