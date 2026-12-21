@@ -1,20 +1,46 @@
 import os
 from datetime import datetime
+from uuid import uuid4
+
 import gradio as gr
 
 from .env import load_env_file
-from .service import SummaryService, SummaryRequest
-from .model import GeminiClient
+from .model import DEFAULT_MODELS, create_summary_client
+from .service import SummaryRequest, SummaryService
+
+LOCAL_MODELS = {
+    "Qwen 2.5 7B (recommended)": "qwen2.5:7b",
+    "Qwen 2.5 3B (lighter)": "qwen2.5:3b",
+    "Gemma 3 4B": "gemma3:4b",
+}
+
+
+def _resolve_local_model(selection: str | None) -> str:
+    if not selection:
+        return DEFAULT_MODELS["local"]
+    return LOCAL_MODELS.get(selection, selection)
 
 
 def create_app() -> gr.Blocks:
     load_env_file()
 
-    MODEL_OPTIONS = {
-        "Gemini 2.0 Flash": "gemini-2.0-flash",
-        "Gemini 2.5 Flash": "gemini-2.5-flash",
-        "Gemini 2.5 Flash Lite": "gemini-2.5-flash-lite",
-        "Gemini 2.5 Pro": "gemini-2.5-pro",
+    CLOUD_PROVIDERS = {
+        "Gemini": "gemini",
+        "OpenAI": "openai",
+        "Anthropic Claude": "anthropic",
+    }
+    CLOUD_MODELS = {
+        "gemini": [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+        ],
+        "openai": ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1"],
+        "anthropic": [
+            "claude-3-5-haiku-latest",
+            "claude-3-7-sonnet-latest",
+            "claude-sonnet-4-20250514",
+        ],
     }
 
     def _format_label(ts: str, model_label: str, instruction: str) -> str:
@@ -35,39 +61,134 @@ def create_app() -> gr.Blocks:
             rows.append([e.get("timestamp", ""), e.get("model_label", ""), instr, summ])
         return rows
 
-    def generate(
+    def generate_local(
         transcript: str,
         instruction: str,
-        api_key: str | None,
-        model_label: str | None,
+        local_model: str | None,
         history: list[dict] | None,
-    ) -> tuple[str, list[dict]]:
-        req = SummaryRequest(
-            transcript=transcript or "",
-            instruction=instruction or "Summarize the key points in bullet points.",
-        )
-        model_id = MODEL_OPTIONS.get(model_label or "", "gemini-2.5-flash")
-        client = GeminiClient(api_key=api_key or None, model=model_id)
-        service = SummaryService(client)
-        result = service.generate_summary(req)
+    ) -> tuple[str, list[dict], dict]:
+        transcript = (transcript or "").strip()
+        instruction = (instruction or "").strip()
+        if not transcript:
+            raise gr.Error("Paste or upload a transcript before generating a summary.")
+        if not instruction:
+            instruction = "Summarize the key points in bullet points."
 
-        # Append to history
+        req = SummaryRequest(
+            transcript=transcript,
+            instruction=instruction,
+        )
+        model_id = _resolve_local_model(local_model)
+        client = create_summary_client("local", model=model_id)
+        service = SummaryService(client)
+        try:
+            result = service.generate_summary(req)
+        except (RuntimeError, TimeoutError) as exc:
+            raise gr.Error(
+                f"Could not generate a local summary. Check that Ollama is running "
+                f"and that '{model_id}' is downloaded. Details: {exc}"
+            ) from exc
+        if not result.strip():
+            raise gr.Error("The local model returned an empty summary.")
+
+        new_history = _append_history(
+            history,
+            provider_label="Ollama (local)",
+            model_id=model_id,
+            instruction=instruction,
+            transcript=transcript,
+            summary=result,
+        )
+        return result, new_history, gr.update(visible=True)
+
+    def improve_with_cloud(
+        transcript: str,
+        instruction: str,
+        provider_label: str | None,
+        model_id: str | None,
+        api_key: str | None,
+        history: list[dict] | None,
+    ) -> tuple[str, list[dict], dict]:
+        provider_label = provider_label or ""
+        provider = CLOUD_PROVIDERS.get(provider_label)
+        if not provider:
+            raise gr.Error("Select a supported cloud provider.")
+        if not transcript or not transcript.strip():
+            raise gr.Error("Paste or upload a transcript before regenerating.")
+
+        env_key = {
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+        }[provider]
+        if not (api_key or "").strip() and not os.getenv(env_key):
+            raise gr.Error(
+                f"Enter your {provider_label} API key or configure {env_key} in .env."
+            )
+
+        req = SummaryRequest(
+            transcript=transcript.strip(),
+            instruction=(instruction or "").strip()
+            or "Summarize the key points in bullet points.",
+        )
+        try:
+            client = create_summary_client(
+                provider,
+                api_key=(api_key or "").strip() or None,
+                model=model_id or DEFAULT_MODELS[provider],
+            )
+            result = SummaryService(client).generate_summary(req)
+        except (RuntimeError, TimeoutError) as exc:
+            raise gr.Error(f"Could not generate with {provider_label}: {exc}") from exc
+        if not result.strip():
+            raise gr.Error(f"{provider_label} returned an empty summary.")
+
+        new_history = _append_history(
+            history,
+            provider_label=provider_label,
+            model_id=model_id or DEFAULT_MODELS[provider],
+            instruction=req.instruction,
+            transcript=req.transcript,
+            summary=result,
+        )
+        return result, new_history, gr.update(value="")
+
+    def _append_history(
+        history: list[dict] | None,
+        provider_label: str,
+        model_id: str,
+        instruction: str,
+        transcript: str,
+        summary: str,
+    ) -> list[dict]:
         new_history = list(history or [])
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         new_history.append(
             {
-                "timestamp": ts,
+                "id": str(uuid4()),
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),
                 "model_id": model_id,
-                "model_label": model_label or "Gemini 2.5 Flash",
-                "instruction": instruction or "",
-                "transcript": transcript or "",
-                "summary": result or "",
+                "model_label": f"{provider_label} · {model_id}",
+                "instruction": instruction,
+                "transcript": transcript,
+                "summary": summary,
             }
         )
-        return result, new_history
+        return new_history
+
+    def update_cloud_provider(provider_label: str) -> tuple[dict, dict]:
+        provider = CLOUD_PROVIDERS[provider_label]
+        return (
+            gr.update(
+                choices=CLOUD_MODELS[provider],
+                value=DEFAULT_MODELS[provider],
+            ),
+            gr.update(
+                value="",
+                placeholder=f"Your {provider_label} API key (or leave blank to use .env)",
+            ),
+        )
 
     with gr.Blocks(title="AI Meeting Summarizer") as demo:
-        api_key_state = gr.State(value=os.getenv("GEMINI_API_KEY"))
         history_state = gr.State(value=[])
 
         with gr.Tabs() as tabs:
@@ -93,19 +214,52 @@ def create_app() -> gr.Blocks:
                 )
 
                 model_dropdown = gr.Dropdown(
-                    label="Model",
-                    choices=list(MODEL_OPTIONS.keys()),
-                    value="Gemini 2.5 Flash",
+                    label="Local model (runs on your computer)",
+                    choices=list(LOCAL_MODELS.items()),
+                    value=DEFAULT_MODELS["local"],
+                    allow_custom_value=True,
                 )
 
                 with gr.Row():
-                    generate_btn = gr.Button("Generate Summary")
+                    generate_btn = gr.Button(
+                        "Generate Local Summary",
+                        variant="primary",
+                    )
                     clear_btn = gr.Button("Clear")
 
                 summary = gr.Textbox(label="Generated Summary (editable)", lines=15)
+                with gr.Group(visible=False) as cloud_panel:
+                    gr.Markdown(
+                        "### Not satisfied? Try a cloud model\n"
+                        "The transcript will be sent to the provider you choose. "
+                        "Use your own API key; it is not saved by this app."
+                    )
+                    cloud_provider = gr.Dropdown(
+                        label="Cloud provider",
+                        choices=list(CLOUD_PROVIDERS.keys()),
+                        value="Gemini",
+                    )
+                    cloud_model = gr.Dropdown(
+                        label="Cloud model",
+                        choices=CLOUD_MODELS["gemini"],
+                        value=DEFAULT_MODELS["gemini"],
+                        allow_custom_value=True,
+                    )
+                    cloud_api_key = gr.Textbox(
+                        label="API key",
+                        placeholder="Your Gemini API key (or leave blank to use .env)",
+                        type="password",
+                    )
+                    cloud_generate_btn = gr.Button("Regenerate with Cloud Model")
 
                 def do_clear():
-                    return gr.update(value=""), gr.update(value=""), gr.update(value="")
+                    return (
+                        gr.update(value=""),
+                        gr.update(value="Summarize in bullet points for executives"),
+                        gr.update(value=""),
+                        gr.update(visible=False),
+                        gr.update(value=""),
+                    )
 
                 def read_file(file_obj):
                     if not file_obj:
@@ -113,30 +267,56 @@ def create_app() -> gr.Blocks:
                     try:
                         with open(file_obj.name, "r", encoding="utf-8") as f:
                             return gr.update(value=f.read())
-                    except Exception:
-                        return gr.update()
+                    except (OSError, UnicodeDecodeError) as exc:
+                        raise gr.Error(f"Could not read transcript: {exc}") from exc
 
                 upload.change(fn=read_file, inputs=upload, outputs=transcript)
 
                 generate_btn.click(
-                    fn=generate,
+                    fn=generate_local,
                     inputs=[
                         transcript,
                         instruction,
-                        api_key_state,
                         model_dropdown,
                         history_state,
                     ],
-                    outputs=[summary, history_state],
+                    outputs=[summary, history_state, cloud_panel],
+                )
+                cloud_provider.change(
+                    fn=update_cloud_provider,
+                    inputs=cloud_provider,
+                    outputs=[cloud_model, cloud_api_key],
+                )
+                cloud_generate_btn.click(
+                    fn=improve_with_cloud,
+                    inputs=[
+                        transcript,
+                        instruction,
+                        cloud_provider,
+                        cloud_model,
+                        cloud_api_key,
+                        history_state,
+                    ],
+                    outputs=[summary, history_state, cloud_api_key],
                 )
                 clear_btn.click(
-                    fn=do_clear, inputs=None, outputs=[transcript, instruction, summary]
+                    fn=do_clear,
+                    inputs=None,
+                    outputs=[
+                        transcript,
+                        instruction,
+                        summary,
+                        cloud_panel,
+                        cloud_api_key,
+                    ],
                 )
 
                 gr.Markdown("Enter recipient emails to share via your email client.")
                 recipients = gr.Textbox(label="Recipient Emails (comma-separated)")
 
                 def make_mailto(recipients_value: str, summary_value: str):
+                    import re
+
                     recips = ",".join(
                         [
                             r.strip()
@@ -144,6 +324,13 @@ def create_app() -> gr.Blocks:
                             if r.strip()
                         ]
                     )
+                    valid_recips = [
+                        r
+                        for r in recips.split(",")
+                        if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", r)
+                    ]
+                    if len(valid_recips) != len([r for r in recips.split(",") if r]):
+                        return ""
                     subject = "AI Meeting Summary"
                     body = summary_value or "(Summary will appear here)"
                     from urllib.parse import quote
@@ -190,7 +377,9 @@ def create_app() -> gr.Blocks:
                     history = history or []
                     labels = [
                         _format_label(
-                            e["timestamp"], e["model_label"], e["instruction"]
+                            e.get("timestamp", ""),
+                            e.get("model_label", ""),
+                            e.get("instruction", ""),
                         )
                         for e in history
                     ]
@@ -218,23 +407,38 @@ def create_app() -> gr.Blocks:
 
                 def load_selected(label: str | None, history: list[dict]):
                     if not label:
-                        return gr.update(), gr.update(), gr.update(), gr.update()
+                        return (
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                        )
                     labels = [
                         _format_label(
-                            e["timestamp"], e["model_label"], e["instruction"]
+                            e.get("timestamp", ""),
+                            e.get("model_label", ""),
+                            e.get("instruction", ""),
                         )
                         for e in (history or [])
                     ]
                     try:
                         idx = labels.index(label)
                     except ValueError:
-                        return gr.update(), gr.update(), gr.update(), gr.update()
+                        return (
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                            gr.update(),
+                        )
                     e = history[idx]
                     return (
                         gr.update(value=e.get("transcript", "")),
                         gr.update(value=e.get("instruction", "")),
                         gr.update(value=e.get("summary", "")),
                         gr.update(selected=0),
+                        gr.update(visible=True),
                     )
 
                 history_state.change(
@@ -250,47 +454,18 @@ def create_app() -> gr.Blocks:
                 load_btn.click(
                     fn=load_selected,
                     inputs=[history_selector, history_state],
-                    outputs=[transcript, instruction, summary, tabs],
+                    outputs=[transcript, instruction, summary, tabs, cloud_panel],
                 )
 
             with gr.Tab("Settings"):
                 gr.Markdown(
-                    "## Settings\nConfigure your Gemini API key for this session."
-                )
-                with gr.Row():
-                    api_key_tb = gr.Textbox(
-                        label="Gemini API Key",
-                        placeholder="Enter GEMINI_API_KEY",
-                        type="password",
-                        value=os.getenv("GEMINI_API_KEY", ""),
-                    )
-                    show_key = gr.Checkbox(label="Show", value=False)
-                save_status = gr.Markdown(visible=False)
-                save_btn = gr.Button("Save Key")
-
-                def toggle_visibility(show: bool, current: str):
-                    return gr.update(
-                        type=("text" if show else "password"), value=current
-                    )
-
-                def save_key(k: str):
-                    if k:
-                        os.environ["GEMINI_API_KEY"] = k
-                    else:
-                        os.environ.pop("GEMINI_API_KEY", None)
-                    # Update state and show status
-                    msg = "Key saved ✅" if k else "Key cleared"
-                    return k or None, gr.update(value=msg, visible=True)
-
-                show_key.change(
-                    fn=toggle_visibility,
-                    inputs=[show_key, api_key_tb],
-                    outputs=api_key_tb,
-                )
-                save_btn.click(
-                    fn=save_key,
-                    inputs=[api_key_tb],
-                    outputs=[api_key_state, save_status],
+                    "## Model setup\n"
+                    "The default summarizer runs locally with Ollama. Install Ollama, "
+                    "then download a model with `ollama pull qwen2.5:7b`. The optional "
+                    "cloud retry sends the transcript to the provider you select. "
+                    "Cloud API keys are used for that request and are not written to "
+                    "the app's environment or saved to disk. You can also configure "
+                    "GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY in `.env`."
                 )
 
     return demo

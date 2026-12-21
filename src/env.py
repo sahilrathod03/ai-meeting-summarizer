@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 
 def get_env(key: str, default: str | None = None) -> str:
@@ -8,11 +9,16 @@ def get_env(key: str, default: str | None = None) -> str:
     return value
 
 
-def load_env_file(path: str = ".env") -> None:
-    if not os.path.exists(path):
+def load_env_file(path: str | os.PathLike[str] | None = None) -> None:
+    env_path = (
+        Path(path)
+        if path is not None
+        else Path(__file__).resolve().parent.parent / ".env"
+    )
+    if not env_path.is_file():
         return
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with env_path.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):

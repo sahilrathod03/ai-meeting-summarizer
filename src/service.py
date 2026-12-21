@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from .model import GeminiClient
+from .model import SummaryClient
 
 
 @dataclass
@@ -10,8 +10,12 @@ class SummaryRequest:
 
 
 class SummaryService:
-    def __init__(self, client: GeminiClient | None = None):
-        self.client = client or GeminiClient()
+    def __init__(self, client: SummaryClient):
+        self.client = client
 
     def generate_summary(self, req: SummaryRequest) -> str:
-        return self.client.summarize(req.transcript, req.instruction)
+        transcript = (req.transcript or "").strip()
+        instruction = (req.instruction or "").strip()
+        if not transcript or not instruction:
+            return ""
+        return self.client.summarize(transcript, instruction)
